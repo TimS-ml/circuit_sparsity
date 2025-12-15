@@ -30,13 +30,22 @@ from circuit_sparsity.inference.kernels import sample_top_k
 
 
 class AbsTopK(nn.Module):
+    """
+    AbsTopK模块: 保留张量中绝对值最大的k个元素
+
+    用于激活稀疏化,只保留激活值绝对值最大的k个元素,其余置零
+    这有助于提高模型的稀疏性和可解释性
+    """
     def __init__(self, k):
         super().__init__()
-        self.k = k
+        self.k = k  # 要保留的top-k元素数量
 
     def forward(self, x):
+        # 获取绝对值最大的k个元素的值和索引
         vals, inds = torch.topk(x.abs(), self.k, dim=-1, sorted=False)
+        # 创建全零张量
         ret = torch.zeros_like(x)
+        # 将top-k元素的原始值(带符号)填回对应位置
         ret.scatter_(-1, inds, x.gather(-1, inds))
         return ret
 
@@ -47,37 +56,54 @@ def barrier():
 
 
 class LayerNorm(nn.Module):
-    """LayerNorm but with an optional bias. PyTorch doesn't support simply bias=False"""
+    """
+    自定义LayerNorm层,支持可选的bias参数
+
+    PyTorch原生LayerNorm不支持简单地设置bias=False,因此实现自定义版本
+    LayerNorm用于归一化每层的激活值,稳定训练过程
+    """
 
     def __init__(self, ndim, bias):
         super().__init__()
-        self.weight = nn.Parameter(torch.ones(ndim))
-        self.bias = nn.Parameter(torch.zeros(ndim)) if bias else None
+        self.weight = nn.Parameter(torch.ones(ndim))  # 可学习的缩放参数
+        self.bias = nn.Parameter(torch.zeros(ndim)) if bias else None  # 可选的偏置参数
 
     def forward(self, input):
+        # 执行layer normalization,eps=1e-5用于数值稳定性
         return F.layer_norm(input, self.weight.shape, self.weight, self.bias, 1e-5)
 
 
 class CausalSelfAttention(nn.Module):
+    """
+    因果自注意力机制(Causal Self-Attention)
+
+    实现GPT风格的masked自注意力,确保每个token只能关注它之前的token
+    支持Flash Attention优化(PyTorch >= 2.0)以提高计算效率
+    """
     def __init__(self, config):
         super().__init__()
-        assert config.d_model % config.n_head == 0
-        # key, query, value projections for all heads, but in a batch
+        assert config.d_model % config.n_head == 0  # 确保模型维度能被注意力头数整除
+
+        # QKV投影: 将输入一次性投影到query, key, value空间
+        # 所有注意力头的QKV在batch中计算,提高效率
         self.c_attn = config.Linear(
             config.d_model, 3 * config.d_head * config.n_head, bias=config.bias
         )
-        # output projection
+        # 输出投影: 将多头注意力的输出投影回模型维度
         self.c_proj = config.Linear(config.d_head * config.n_head, config.d_model, bias=config.bias)
-        # regularization
-        self.attn_dropout = nn.Dropout(config.dropout)
-        self.resid_dropout = nn.Dropout(config.dropout)
-        self.n_head = config.n_head
-        self.d_head = config.d_head
-        self.d_model = config.d_model
+
+        # 正则化: dropout用于防止过拟合
+        self.attn_dropout = nn.Dropout(config.dropout)  # 注意力权重的dropout
+        self.resid_dropout = nn.Dropout(config.dropout)  # 残差连接的dropout
+
+        # 注意力头配置
+        self.n_head = config.n_head  # 注意力头数量
+        self.d_head = config.d_head  # 每个注意力头的维度
+        self.d_model = config.d_model  # 模型总维度
         self.dropout = config.dropout
 
         self.config = config
-        # flash attention make GPU go brrrrr but support is only in PyTorch >= 2.0
+        # Flash Attention优化: 使GPU计算更快,但仅在PyTorch >= 2.0中支持
         self.flash = hasattr(torch.nn.functional, "scaled_dot_product_attention") and config.flash
 
         if self.flash:
@@ -95,15 +121,29 @@ class CausalSelfAttention(nn.Module):
                 ),
             )
     def forward(self, x):
-        B, T, C = x.size()  # batch size, sequence length, embedding dimensionality (d_model)
+        """
+        前向传播: 执行因果自注意力计算
 
+        Args:
+            x: 输入张量, shape=(B, T, C)
+               B=batch_size, T=sequence_length, C=d_model
+
+        Returns:
+            注意力输出, shape=(B, T, C)
+        """
+        B, T, C = x.size()  # B=批次大小, T=序列长度, C=嵌入维度(d_model)
+
+        # 可选的激活稀疏化: 只保留最重要的激活值
         x = self.config.maybe_activation_sparsity(x, "attn_in")
+        # hook_save用于保存中间激活值,便于分析和可视化
         x = hook_save("act_in", x)
 
+        # 调试模式: 检查输入是否包含NaN值
         if self.config.debug_nans:
             assert x.isfinite().all(), "nan in input"
 
-        # calculate query, key, values for all heads in batch and move head forward to be the batch dim
+        # 计算所有注意力头的query, key, value
+        # 一次性投影后分割,而不是分别计算,提高效率
         q, k, v = self.c_attn(x).split(self.n_head * self.d_head, dim=2)
 
         k = self.config.maybe_activation_sparsity(k, "attn_k")
@@ -168,42 +208,67 @@ class CausalSelfAttention(nn.Module):
 
 
 class MLP(nn.Module):
+    """
+    多层感知机(MLP)模块
+
+    Transformer中的前馈神经网络,用于对每个位置的表示进行非线性变换
+    结构: Linear -> Activation -> Linear
+    通常d_mlp = 4 * d_model (扩展因子为4)
+    """
     def __init__(self, config):
         super().__init__()
         self.config = config
+        # 第一层线性变换: 扩展到更高维度(通常4倍)
         self.c_fc = config.Linear(config.d_model, config.d_mlp, bias=config.bias)
+        # 激活函数: GELU(GPT-2风格)或ReLU
         self.act_fn = {
             "gelu": nn.GELU(),
             "relu": nn.ReLU(),
         }[config.activation_type]
+        # 第二层线性变换: 投影回原始维度
         self.c_proj = config.Linear(config.d_mlp, config.d_model, bias=config.bias)
+        # Dropout用于正则化
         self.dropout = nn.Dropout(config.dropout)
 
     def forward(self, x):
+        """
+        MLP前向传播
+
+        执行: x -> Linear -> Activation -> Linear -> Dropout
+        在每个关键步骤保存激活值用于分析
+        """
+        # 输入激活稀疏化
         x = self.config.maybe_activation_sparsity(x, "mlp_in")
-        x = hook_save("act_in", x)
+        x = hook_save("act_in", x)  # 保存MLP输入
 
         if self.config.debug_nans:
             assert x.isfinite().all(), "nan in mlp input"
 
+        # 第一层线性变换: d_model -> d_mlp (通常扩展4倍)
         x = self.c_fc(x)
 
         if self.config.debug_nans:
             assert x.isfinite().all(), "nan in mlp after c_fc"
 
+        # 非线性激活函数
         x = self.act_fn(x)
+        # 神经元级别的激活稀疏化
         x = self.config.maybe_activation_sparsity(x, "mlp_neuron")
-        x = hook_save("post_act", x)
+        x = hook_save("post_act", x)  # 保存激活后的值
 
         if self.config.debug_nans:
             assert x.isfinite().all(), "nan in mlp after act"
 
+        # 第二层线性变换: d_mlp -> d_model (投影回原始维度)
         x = self.c_proj(x)
 
         if self.config.debug_nans:
             assert x.isfinite().all(), "nan in mlp after c_proj"
+
+        # Dropout正则化
         x = self.dropout(x)
 
+        # 输出激活稀疏化
         x = self.config.maybe_activation_sparsity(x, "mlp_out")
         return x
 
@@ -283,23 +348,35 @@ class SDPAWithSink(nn.Module):
 
 
 class Block(nn.Module):
-    # block exactly satisfies the invariant that forward = forward_mlp_block . forward_attn_block
+    """
+    Transformer块(Block)
+
+    标准Transformer层,包含:
+    1. 注意力子层: LayerNorm -> Attention -> 残差连接
+    2. MLP子层: LayerNorm -> MLP -> 残差连接
+
+    重要不变式: forward = forward_mlp_block ∘ forward_attn_block
+    (即完整的forward等价于先执行注意力块再执行MLP块)
+    """
     def __init__(self, config):
         super().__init__()
         self.config = config
 
+        # 注意力子层的LayerNorm (Pre-LN架构)
         self.ln_1 = (
-            nn.RMSNorm(config.d_model)
+            nn.RMSNorm(config.d_model)  # RMSNorm: 更简单的归一化方式
             if config.rms_norm
-            else LayerNorm(config.d_model, bias=config.ln_bias)
+            else LayerNorm(config.d_model, bias=config.ln_bias)  # 标准LayerNorm
         )
-        self.attn = CausalSelfAttention(config)
+        self.attn = CausalSelfAttention(config)  # 因果自注意力层
+
+        # MLP子层的LayerNorm (Pre-LN架构)
         self.ln_2 = (
             nn.RMSNorm(config.d_model)
             if config.rms_norm
             else LayerNorm(config.d_model, bias=config.ln_bias)
         )
-        self.mlp = MLP(config)
+        self.mlp = MLP(config)  # 前馈神经网络层
 
     def forward_attn_block(self, x):
         x = hook_save("resid_in", x)
@@ -558,24 +635,40 @@ class GPTConfig:
 
 
 class GPT(nn.Module):
+    """
+    GPT语言模型主类
+
+    实现完整的GPT架构,包括:
+    - Token嵌入层(wte)和位置嵌入层(wpe)
+    - 多层Transformer块
+    - 最终的LayerNorm和输出投影
+
+    支持多种配置选项:
+    - 稀疏激活
+    - Flash Attention
+    - 梯度检查点(gradient checkpointing)
+    - 权重共享(tied embeddings)
+    """
     def __init__(self, config):
         super().__init__()
         assert config.vocab_size is not None
         assert config.block_size is not None
         self.config = config
 
+        # 根据配置选择Block类型
         if config.cat_pos_emb:
-            block_cls = BlockCatPosEmb
+            block_cls = BlockCatPosEmb  # 位置嵌入拼接版本
         else:
-            block_cls = Block
+            block_cls = Block  # 标准版本
 
+        # Transformer核心组件
         self.transformer = nn.ModuleDict(
             dict(
-                wte=nn.Embedding(config.vocab_size, config.d_model),
-                wpe=nn.Embedding(config.block_size, config.d_pos_emb or config.d_model),
-                drop=nn.Dropout(config.dropout),
-                h=nn.ModuleList([(block_cls(config)) for _ in range(config.n_layer)]),
-                ln_f=nn.RMSNorm(config.d_model)
+                wte=nn.Embedding(config.vocab_size, config.d_model),  # Token嵌入表
+                wpe=nn.Embedding(config.block_size, config.d_pos_emb or config.d_model),  # 位置嵌入表
+                drop=nn.Dropout(config.dropout),  # 嵌入层的dropout
+                h=nn.ModuleList([(block_cls(config)) for _ in range(config.n_layer)]),  # Transformer块列表
+                ln_f=nn.RMSNorm(config.d_model)  # 最终LayerNorm
                 if config.rms_norm
                 else LayerNorm(config.d_model, bias=config.ln_bias),
             )
@@ -681,21 +774,40 @@ class GPT(nn.Module):
             torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
 
     def forward(self, idx, targets=None, include_resid_mid=False):
-        device = idx.device
-        b, t = idx.size()
+        """
+        GPT模型的前向传播
 
+        Args:
+            idx: 输入token索引, shape=(batch_size, seq_len)
+            targets: 可选的目标token索引,用于计算损失
+            include_resid_mid: 是否包含每个子层之间的残差值(用于详细分析)
+
+        Returns:
+            logits: 预测的logits, shape=(batch_size, seq_len, vocab_size)
+            loss: 交叉熵损失(如果提供了targets)
+            hs: 隐藏状态列表(deprecated,建议使用hook)
+        """
+        device = idx.device
+        b, t = idx.size()  # batch_size, sequence_length
+
+        # 序列长度检查
         assert t <= self.config.block_size, (
             f"Cannot forward sequence of length {t}, block size is only {self.config.block_size}"
         )
-        # pos = torch.arange(0, t, dtype=torch.long, device=device)  # shape (t)
 
-        # forward the GPT model itself
-        tok_emb = self.transformer.wte(idx)  # token embeddings of shape (b, t, d_model)
-        # pos_emb = self.transformer.wpe(pos)  # position embeddings of shape (t, d_model)
-        pos_emb = self.transformer.wpe.weight[:t].unsqueeze(0)
+        # === 嵌入层 ===
+        # Token嵌入: 将token ID映射到d_model维向量
+        tok_emb = self.transformer.wte(idx)  # shape=(b, t, d_model)
+
+        # 位置嵌入: 为每个位置添加位置信息
+        pos_emb = self.transformer.wpe.weight[:t].unsqueeze(0)  # shape=(1, t, d_pos_emb)
+
+        # 根据配置决定如何组合token和position嵌入
         if self.config.cat_pos_emb:
+            # 拼接模式: 将位置嵌入拼接到token嵌入
             x = self.transformer.drop(tok_emb)
         else:
+            # 相加模式: 将位置嵌入加到token嵌入(GPT-2风格)
             x = self.transformer.drop(tok_emb + pos_emb)
 
         if self.config.debug_nans:
@@ -904,36 +1016,68 @@ def list_join(xss: list[list]) -> list:
 
 
 def load_model(model_path, flash=False, grad_checkpointing=False, cuda=True):
+    """
+    从磁盘加载预训练的GPT模型
+
+    Args:
+        model_path: 模型目录路径,应包含beeg_config.json和final_model.pt
+        flash: 是否启用Flash Attention(需要PyTorch >= 2.0)
+        grad_checkpointing: 是否启用梯度检查点以节省内存
+        cuda: 是否将模型加载到GPU
+
+    Returns:
+        加载好的GPT模型(已设置为eval模式)
+
+    文件结构:
+        model_path/
+        ├── beeg_config.json  # 模型配置
+        └── final_model.pt    # 模型权重
+    """
+    # 加载配置文件
     beeg_config_json = json.loads(
         read_file_cached(f"{model_path}/beeg_config.json").decode()
     )
+
+    # 配置兼容性处理
     if "n_mlp" in beeg_config_json:
-        beeg_config_json["d_mlp"] = beeg_config_json.pop("n_mlp")
+        beeg_config_json["d_mlp"] = beeg_config_json.pop("n_mlp")  # 旧版本字段名转换
+
+    # 应用运行时配置
     beeg_config_json["flash"] = flash
     if "sink" not in beeg_config_json:
         beeg_config_json["sink"] = False
-    assert not (beeg_config_json["sink"] and not flash), "WARNING: attention sink is only supported with flash=True, this will silently break the model"
+
+    # 验证配置兼容性
+    assert not (beeg_config_json["sink"] and not flash), \
+        "WARNING: attention sink is only supported with flash=True, this will silently break the model"
     beeg_config_json["grad_checkpointing"] = grad_checkpointing
 
+    # 移除不支持的配置
     if "use_tied_aux_matrix" in beeg_config_json:
         assert not beeg_config_json.pop("use_tied_aux_matrix")
 
+    # 创建模型配置和实例
     config = GPTConfig(**beeg_config_json)
     ckpt_path = bf.join(f"{model_path}", "final_model.pt")
 
     model = GPT(config)
-    # model.bake_tied_aux_matrix_()
+
+    # 加载模型权重
     map_location = "cuda" if cuda else "cpu"
     sd = torch.load(
         io.BytesIO(read_file_cached(ckpt_path)),
-        weights_only=True,
+        weights_only=True,  # 安全性: 只加载权重
         map_location=map_location,
     )
+
+    # 处理可能缺失的参数
     if "final_logits_bias" not in sd:
         sd["final_logits_bias"] = torch.zeros(config.vocab_size)
-    model.load_state_dict(sd, strict=False)
 
+    model.load_state_dict(sd, strict=False)  # strict=False允许部分参数缺失
+
+    # 设置设备和模式
     if cuda:
         model.cuda()
-    model.eval()
+    model.eval()  # 设置为评估模式
     return model
